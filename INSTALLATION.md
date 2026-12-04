@@ -25,7 +25,7 @@ Inside the extracted ZIP, you will find two folders: **Fuses** and **Templates**
 
 `%AppData%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Templates`
 
-2. In the extracted ZIP, open **Templates** and copy the **Edit** folder.
+2. In a separate File Explorer window, open the **Templates** folder from the extracted ZIP and copy the **Edit** folder.
 3. Switch back to the destination **Templates** folder and paste **Edit** there. This places the `.setting` file under `Templates\Edit\Generators`.
 
 ### What if the folders do not exist?
