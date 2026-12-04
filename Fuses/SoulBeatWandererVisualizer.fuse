@@ -1,0 +1,552 @@
+-- SoulBeat Wanderer Visualizer 1.0.0: single-image rendering engine.
+-- Local one-time audio analysis; no file access in Process.
+FuRegisterClass("SoulBeatWandererVisualizer", CT_SourceTool, {
+    REGS_Name = "SoulBeat Wanderer Visualizer", REGS_Category = "SoulBeat Wanderer",
+    REGS_OpIconString = "SBW", REGS_OpDescription = "Audio-reactive bar generator",
+    REG_Source_GlobalCtrls = true, REG_Source_SizeCtrls = true,
+    REG_Source_AspectCtrls = true, REG_Source_DepthCtrls = true,
+    REG_TimeVariant = true, REG_NoMotionBlurCtrls = true,
+    REG_NoObjMatCtrls = true,
+})
+
+local floor, min, max, sqrt = math.floor, math.min, math.max, math.sqrt
+local function clamp(x,a,b) return min(b,max(a,x)) end
+local N,BANDS,HZ,MAX_SECONDS=4096,64,60,600
+local function plan(rate)
+    local rev,window,cos,sin,band={},{},{},{},{}
+    local j=0
+    for i=0,N-1 do
+        rev[i+1]=j+1; window[i+1]=0.5-0.5*math.cos(2*math.pi*i/(N-1))
+        local bit=N/2
+        while bit>=1 and j>=bit do j=j-bit; bit=bit/2 end
+        j=j+bit
+    end
+    for k=0,N/2-1 do cos[k]=math.cos(-2*math.pi*k/N); sin[k]=math.sin(-2*math.pi*k/N) end
+    for k=1,N/2 do
+        local f=k*rate/N
+        if f>=20 and f<=20000 then band[k]=min(BANDS,1+floor(BANDS*math.log(f/20)/math.log(1000))) end
+    end
+    return rev,window,cos,sin,band
+end
+-- Streaming centered FFT: bounded PCM ring, no whole-song PCM allocation.
+local function analyzer(rate)
+    assert(rate>=8000 and rate<=192000,"Unsupported sample rate")
+    local rev,window,cos,sin,band=plan(rate)
+    local re,im,ring,frames={},{},{},{}
+    local total,frame=0,0
+    local occupied={}; for _,b in pairs(band) do occupied[b]=true end
+    local gaps={}
+    for b=1,BANDS do
+        if not occupied[b] then
+            local l,r=b-1,b+1
+            while l>=1 and not occupied[l] do l=l-1 end
+            while r<=BANDS and not occupied[r] do r=r+1 end
+            -- Low-resolution bins can be interpolated, but frequencies above Nyquist stay silent.
+            if l>=1 and r<=BANDS then gaps[b]={l,r,(b-l)/(r-l)} end
+        end
+    end
+    local function spectrum(center)
+        for i=1,N do
+            local src=center+i-N/2
+            local x=src>=1 and src<=total and ring[(src-1)%N+1] or 0
+            re[rev[i]]=(x or 0)*window[i]; im[rev[i]]=0
+        end
+        local len=2
+        while len<=N do
+            local half,step=len/2,N/len
+            for base=1,N,len do
+                for k=0,half-1 do
+                    local a,b=base+k,base+k+half; local t=k*step
+                    local r=re[b]*cos[t]-im[b]*sin[t]; local v=re[b]*sin[t]+im[b]*cos[t]
+                    re[b],im[b]=re[a]-r,im[a]-v; re[a],im[a]=re[a]+r,im[a]+v
+                end
+            end
+            len=len*2
+        end
+        local row={}; for b=1,BANDS do row[b]=0 end
+        for k=1,N/2 do
+            local b=band[k]
+            if b then row[b]=row[b]+re[k+1]^2+im[k+1]^2 end
+        end
+        for b=1,BANDS do row[b]=sqrt(row[b])*4/N end
+        for b,g in pairs(gaps) do row[b]=row[g[1]]*(1-g[3])+row[g[2]]*g[3] end
+        frames[#frames+1]=row
+    end
+    local function push(x)
+        total=total+1
+        assert(total<=rate*MAX_SECONDS,"Audio exceeds 10-minute audio limit")
+        ring[(total-1)%N+1]=x
+        local center=floor(frame*rate/HZ+0.5)
+        if total>=center+N/2 then spectrum(center); frame=frame+1 end
+    end
+    local function finish()
+        assert(total>0,"Empty audio")
+        local count=math.ceil(total/rate*HZ)
+        while frame<count do spectrum(floor(frame*rate/HZ+0.5)); frame=frame+1 end
+        return frames,total/rate
+    end
+    return push,finish
+end
+-- Robust shared and per-band reference, then compress quieter details. No hard normalization of silence.
+local function encode(frames,duration)
+    local bins,global={},{}; for b=1,BANDS do bins[b]={} end
+    local function index(x) return min(255,floor(sqrt(max(0,x))*180+0.5)) end
+    for _,row in ipairs(frames) do
+        local peak=0
+        for b=1,BANDS do local k=index(row[b]); bins[b][k]=(bins[b][k] or 0)+1; peak=max(peak,k) end
+        global[peak]=(global[peak] or 0)+1
+    end
+    local function percentile(hist)
+        local target=math.ceil(#frames*0.95); local count=0
+        for k=0,255 do count=count+(hist[k] or 0); if count>=target then return (k/180)^2 end end
+        return 1
+    end
+    local ref=max(0.015,percentile(global)); local refs={}
+    for b=1,BANDS do refs[b]=max(0.006,ref*0.16,percentile(bins[b])*0.85) end
+    local hex={}; for i=0,255 do hex[i]=string.format("%02x",i) end
+    local chunks={}; local cells={}
+    for i,row in ipairs(frames) do
+        for b=1,BANDS do
+            local a=max(0,row[b]-refs[b]*0.012)/refs[b]
+            cells[b]=hex[floor(clamp(sqrt(a)*0.78,0,1)*255+0.5)]
+        end
+        chunks[i]=table.concat(cells)
+    end
+    return "SBWV2\n"..string.format("%.9f",duration).."\n"..table.concat(chunks)
+end
+-- Fixed-width printable records stored in a hidden Text input, not a file.
+local function spectrumReader(data,path)
+    if type(data)~="string" or type(path)~="string" then return nil end
+    local prefix=path=="" and "SBWV2\n" or "SBWV1\n"..path.."\n"
+    if data:sub(1,#prefix)~=prefix then return nil end
+    local stop=data:find("\n",#prefix+1,true)
+    if not stop then return nil end
+    local duration=tonumber(data:sub(#prefix+1,stop-1)); local size=#data-stop
+    if not duration or duration<=0 or duration>MAX_SECONDS or size<=0 or size%(BANDS*2)~=0 then return nil end
+    local frames=size/(BANDS*2)
+    if math.abs(frames-math.ceil(duration*HZ))>1 then return nil end
+    local function nib(x) if x>=48 and x<=57 then return x-48 elseif x>=97 and x<=102 then return x-87 end return 0 end
+    local function cell(f,b)
+        if f<0 or f>=frames then return 0 end
+        local pos=stop+1+2*(f*BANDS+b-1)
+        local a,c=data:byte(pos,pos+1)
+        return (16*nib(a)+nib(c))/255
+    end
+    return function(t,b)
+        if t<0 or t>=duration then return 0 end
+        b=clamp(b,1,BANDS); local lo=floor(b); local hi=min(BANDS,lo+1); local u=b-lo
+        local f=t*HZ; local j=floor(f); local v=f-j; local nextFrame=min(frames-1,j+1)
+        local x=cell(j,lo)*(1-u)+cell(j,hi)*u
+        local y=cell(nextFrame,lo)*(1-u)+cell(nextFrame,hi)*u
+        return x*(1-v)+y*v
+    end,duration
+end
+local function u16(s,p)
+    local a,b = s:byte(p,p+1); return a+256*b
+end
+local function u32(s,p) return u16(s,p)+65536*u16(s,p+2) end
+local function exact(f,n)
+    local s=f:read(n); assert(s and #s==n,"Truncated WAV"); return s
+end
+local function readPCM(f)
+    local h=exact(f,12)
+    assert(h:sub(1,4)=="RIFF" and h:sub(9,12)=="WAVE","Not a standard RIFF WAV")
+    local size=assert(f:seek("end")); local limit=min(size,u32(h,5)+8)
+    local pos,fmt,dataPos,dataSize=12
+    for _=1,4096 do
+        if pos+8>limit then break end
+        assert(f:seek("set",pos)); local c=exact(f,8)
+        local id,len=c:sub(1,4),u32(c,5); local start=pos+8
+        assert(start+len<=limit,"Invalid WAV chunk length")
+        if id=="fmt " and not fmt then
+            assert(len>=16,"Invalid WAV format chunk"); fmt=exact(f,min(len,40))
+        elseif id=="data" and not dataPos then dataPos,dataSize=start,len end
+        if fmt and dataPos then break end
+        pos=start+len+len%2
+    end
+    assert(fmt and dataPos,"Missing WAV format or data")
+    local format,channels,rate,align,bits=u16(fmt,1),u16(fmt,3),u32(fmt,5),u16(fmt,13),u16(fmt,15)
+    if format==65534 then
+        assert(#fmt>=40 and u16(fmt,17)>=22,"Invalid extensible WAV")
+        assert(fmt:sub(29,40)==string.char(0,0,16,0,128,0,0,170,0,56,155,113),"Unsupported WAV subtype")
+        local valid=u16(fmt,19); assert(valid>0 and valid<=bits,"Invalid valid-bit count")
+        format=u32(fmt,25)
+    end
+    assert((format==1 and (bits==16 or bits==24 or bits==32)) or (format==3 and bits==32),"Unsupported WAV encoding (use 16/24/32-bit PCM or 32-bit float)")
+    assert(channels==1 or channels==2,"Use mono or stereo audio")
+    assert(rate>=8000 and rate<=192000 and align==channels*bits/8,"Invalid WAV format")
+    local count=floor(dataSize/align)
+    assert(count>0 and count<=rate*MAX_SECONDS,"Empty audio or exceeds 10-minute audio limit")
+    local push,finish=analyzer(rate)
+    assert(f:seek("set",dataPos))
+    local function scalar(bytes,p)
+        local v=u16(bytes,p)
+        if bits==24 then v=v+65536*bytes:byte(p+2) elseif bits==32 then v=u32(bytes,p) end
+        if format==3 then
+            local sign=v>=2147483648 and -1 or 1; v=v%2147483648
+            local e=floor(v/8388608); local m=v%8388608
+            if e==255 then return 0 end
+            if e==0 then return sign*m/8388608*2^-126 end
+            return clamp(sign*(1+m/8388608)*2^(e-127),-1,1)
+        end
+        local half=2^(bits-1); if v>=half then v=v-2*half end; return v/half
+    end
+    local remain=count
+    while remain>0 do
+        local block=min(remain,8192); local bytes=exact(f,block*align)
+        for i=0,block-1 do
+            local p=i*align+1; local x=scalar(bytes,p)
+            if channels==2 then local y=scalar(bytes,p+bits/8); x=(x+y)*0.5 end
+            push(x)
+        end
+        remain=remain-block
+    end
+    local frames,duration=finish(); return frames,duration,rate,channels
+end
+local function loadWAV(path)
+    assert(io and io.open,"Lua file I/O unavailable in this Fuse environment")
+    local f=io.open(path,"rb"); assert(f,"Cannot open WAV")
+    local ok,a,b,c,d=pcall(readPCM,f); f:close(); if not ok then error(a,0) end
+    return a,b,c,d
+end
+-- Windows Media Foundation decoder. Only opens an explicitly selected local file.
+-- API reference: https://learn.microsoft.com/en-us/windows/win32/medfound/tutorial--decoding-audio
+local mfFFI
+local function mediaFoundation()
+    if mfFFI then return mfFFI end
+    local F = ffi or require('ffi')
+    assert(F.os=='Windows' and F.abi('64bit'),'64-bit Windows required')
+    if not pcall(F.typeof, "SBWV_GUID") then F.cdef[[
+        typedef struct { uint32_t d1; uint16_t d2,d3; uint8_t d4[8]; } SBWV_GUID;
+        int32_t __stdcall CoInitializeEx(void *, uint32_t);
+        void __stdcall CoUninitialize(void);
+        void __stdcall CoTaskMemFree(void *);
+        int32_t __stdcall MFStartup(uint32_t, uint32_t);
+        int32_t __stdcall MFShutdown(void);
+        int32_t __stdcall MFCreateMediaType(void **);
+        int32_t __stdcall MFCreateWaveFormatExFromMFMediaType(void *, void **, uint32_t *, uint32_t);
+        int32_t __stdcall MFCreateSourceReaderFromURL(const uint16_t *, void *, void **);
+        int __stdcall MultiByteToWideChar(uint32_t,uint32_t,const char *,int,uint16_t *,int);
+        uint32_t __stdcall GetDriveTypeW(const uint16_t *);
+        uint32_t __stdcall GetFileAttributesW(const uint16_t *);
+    ]] end
+    mfFFI=F; return F
+end
+local function widePath(F,kernel,path)
+    local n=kernel.MultiByteToWideChar(65001,8,path,-1,nil,0)
+    assert(n>0 and n<32768,'Invalid UTF-8 path')
+    local wide=F.new('uint16_t[?]',n)
+    assert(kernel.MultiByteToWideChar(65001,8,path,-1,wide,n)==n,'Path conversion failed')
+    return wide
+end
+
+local function localAudioPath(path)
+    assert(type(path)=="string" and path:match("^[A-Za-z]:[/\\]") and not path:sub(3):find(":",1,true) and not path:find("[%z\r\n]"),"Select a local WAV or MP3 file")
+    local normalized=path:gsub("/","\\")
+    local root=normalized:sub(1,3)
+    local F=mediaFoundation()
+    local kernel=F.load('kernel32')
+    local drive=tonumber(kernel.GetDriveTypeW(widePath(F,kernel,root)))
+    assert(drive==2 or drive==3 or drive==5 or drive==6,"Select audio on a local drive")
+    local current=root:sub(1,2)
+    for component in normalized:sub(4):gmatch("[^\\]+") do
+        assert(not component:find("[. ]$"),"Unsupported audio path")
+        current=current.."\\"..component
+        local attrs=tonumber(kernel.GetFileAttributesW(widePath(F,kernel,current)))
+        assert(attrs~=4294967295,"Cannot access audio path")
+        assert(floor(attrs/1024)%2==0,"Audio paths through links or redirected folders are unsupported")
+        local directory=floor(attrs/16)%2==1
+        assert(directory==(current~=normalized),"Select a local audio file")
+    end
+    assert(current==normalized,"Unsupported audio path")
+    return normalized
+end
+
+local function decodeMP3(path)
+    local F=mediaFoundation()
+    local ole,plat,read,kernel=F.load('ole32'),F.load('mfplat'),F.load('mfreadwrite'),F.load('kernel32')
+    local function check(hr,step)
+        assert(hr>=0,step..' HRESULT '..string.format('0x%08X',tonumber(hr)%4294967296))
+    end
+    local function method(obj,slot,signature)
+        assert(obj~=nil,'Missing COM object')
+        local v=F.cast('void ***',obj)[0]
+        return F.cast(signature,v[slot])
+    end
+    local function release(obj)
+        if obj~=nil then method(obj,2,'uint32_t (__stdcall *)(void *)')(obj) end
+    end
+    local function guid(a,b,c,d)
+        local g=F.new('SBWV_GUID[1]'); g[0].d1=a; g[0].d2=b; g[0].d3=c
+        for i=1,8 do g[0].d4[i-1]=d[i] end
+        return g
+    end
+    local major=guid(0x48eba18e,0xf8c9,0x4687,{0xbf,0x11,0x0a,0x74,0xc9,0xf9,0x6a,0x8f})
+    local subtype=guid(0xf7e34c9a,0x42e8,0x4714,{0xb7,0x4b,0xcb,0x29,0xd7,0x2c,0x35,0xe5})
+    local audio=guid(0x73647561,0,0x10,{0x80,0,0,0xaa,0,0x38,0x9b,0x71})
+    local pcm=guid(1,0,0x10,{0x80,0,0,0xaa,0,0x38,0x9b,0x71})
+    local FIRST_AUDIO,ALL=0xfffffffd,0xfffffffe
+    local reader,partial,current,sample,buffer,wave
+    local locked,comStarted,mfStarted=false,false,false
+    local function clearSample()
+        if locked then method(buffer,4,'int32_t (__stdcall *)(void *)')(buffer); locked=false end
+        release(buffer); buffer=nil; release(sample); sample=nil
+    end
+    local function run()
+        local hr=ole.CoInitializeEx(nil,0)
+        if hr>=0 then comStarted=true else
+            assert(tonumber(hr)%4294967296==0x80010106,'CoInitializeEx failed: '..tostring(hr))
+        end
+        check(plat.MFStartup(0x00020070,1),'MFStartup'); mfStarted=true
+        local wide=widePath(F,kernel,path)
+        local ptr=F.new('void *[1]')
+        local hrOpen=read.MFCreateSourceReaderFromURL(wide,nil,ptr); reader=ptr[0]; check(hrOpen,'Open source')
+        local selectStream=method(reader,4,'int32_t (__stdcall *)(void *,uint32_t,int32_t)')
+        check(selectStream(reader,ALL,0),'Disable streams'); check(selectStream(reader,FIRST_AUDIO,1),'Select audio')
+        ptr[0]=nil; local hrType=plat.MFCreateMediaType(ptr); partial=ptr[0]; check(hrType,'Create media type')
+        -- IMFAttributes::SetGUID is slot 24 (including IUnknown).
+        local setGUID=method(partial,24,'int32_t (__stdcall *)(void *,const SBWV_GUID *,const SBWV_GUID *)')
+        check(setGUID(partial,major,audio),'Set audio major type'); check(setGUID(partial,subtype,pcm),'Set PCM subtype')
+        check(method(reader,7,'int32_t (__stdcall *)(void *,uint32_t,uint32_t *,void *)')(reader,FIRST_AUDIO,nil,partial),'Select PCM decoder')
+        ptr[0]=nil; local hrCurrent=method(reader,6,'int32_t (__stdcall *)(void *,uint32_t,void **)')(reader,FIRST_AUDIO,ptr); current=ptr[0]; check(hrCurrent,'Get output format')
+        local bytes=F.new('uint32_t[1]'); ptr[0]=nil
+        local hrWave=plat.MFCreateWaveFormatExFromMFMediaType(current,ptr,bytes,0); wave=ptr[0]; check(hrWave,'Get PCM format')
+        assert(wave~=nil and bytes[0]>=16,'Invalid PCM format structure')
+        local fmt=F.string(wave,16)
+        local tag,ch,rate,align,bits=u16(fmt,1),u16(fmt,3),u32(fmt,5),u16(fmt,13),u16(fmt,15)
+        assert(tag==1 and bits==16 and (ch==1 or ch==2) and align==ch*2,'Decoder did not return 16-bit mono/stereo PCM')
+        assert(rate>=8000 and rate<=192000,'Unexpected sample rate')
+        local push,finish=analyzer(rate)
+        local ended=false
+        local flags=F.new('uint32_t[1]'); local pbytes=F.new('uint8_t *[1]'); local length=F.new('uint32_t[1]')
+        local readSample=method(reader,9,'int32_t (__stdcall *)(void *,uint32_t,uint32_t,uint32_t *,uint32_t *,int64_t *,void **)')
+        local function has(v,b) return floor(v/b)%2==1 end
+        for _=1,1000000 do
+            ptr[0]=nil; flags[0]=0
+            local hrRead=readSample(reader,FIRST_AUDIO,0,nil,flags,nil,ptr); sample=ptr[0]; check(hrRead,'Read sample')
+            local fl=tonumber(flags[0]); assert(not has(fl,1) and not has(fl,32),'Decoder error or format changed')
+            if sample~=nil then
+                ptr[0]=nil
+                local hrBuffer=method(sample,41,'int32_t (__stdcall *)(void *,void **)')(sample,ptr); buffer=ptr[0]; check(hrBuffer,'Get audio buffer')
+                pbytes[0]=nil; length[0]=0
+                check(method(buffer,3,'int32_t (__stdcall *)(void *,uint8_t **,uint32_t *,uint32_t *)')(buffer,pbytes,nil,length),'Lock audio buffer'); locked=true
+                local len=tonumber(length[0]); assert(len%align==0,'Incomplete PCM frame')
+                local count=floor(len/align)
+                if count>0 then
+                    assert(pbytes[0]~=nil,'Null PCM data')
+                    local data=F.cast('const int16_t *',pbytes[0])
+                    for i=0,count-1 do
+                        local x=tonumber(data[i*ch]); if ch==2 then x=(x+tonumber(data[i*ch+1]))*0.5 end
+                        push(x/32768)
+                    end
+                end
+                clearSample()
+            end
+            if has(fl,2) then ended=true; break end
+        end
+        assert(ended,'Decoder did not reach end of file')
+        local frames,duration=finish(); return frames,duration,rate,ch
+    end
+    local ok,a,b,c,d=pcall(run)
+    clearSample(); if wave~=nil then ole.CoTaskMemFree(wave) end
+    release(current); release(partial); release(reader)
+    if mfStarted then plat.MFShutdown() end
+    if comStarted then ole.CoUninitialize() end
+    if not ok then error(a,0) end
+    return a,b,c,d
+end
+function Create()
+    InMovementStyle = self:AddInput("Movement style", "MovementStyle", {
+        LINKID_DataType = "Number", INPID_InputControl = "ComboControl",
+        INP_Default = 0, INP_MinScale = 0, INP_MaxScale = 4,
+        INP_MinAllowed = 0, INP_MaxAllowed = 4, INP_Integer = true,
+        { CCS_AddString = "Organic" }, { CCS_AddString = "Dynamic" }, { CCS_AddString = "Flow" }, { CCS_AddString = "Pulse" }, { CCS_AddString = "Classic" },
+    })
+    InBarCount = self:AddInput("Bar count", "BarCount", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        INP_Default = 36, INP_MinScale = 8, INP_MaxScale = 64,
+        INP_MinAllowed = 8, INP_MaxAllowed = 64, INP_Integer = true,
+    })
+    InBarWidth = self:AddInput("Bar thickness", "BarWidth", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        INP_Default = 0.012, INP_MinScale = 0.002, INP_MaxScale = 0.022,
+        INP_MinAllowed = 0.002, INP_MaxAllowed = 0.022,
+    })
+    InBarGap = self:AddInput("Bar spacing", "BarGap", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        INP_Default = 0.009, INP_MinScale = 0, INP_MaxScale = 0.018,
+        INP_MinAllowed = 0, INP_MaxAllowed = 0.018,
+    })
+    InMinHeight = self:AddInput("Minimum height", "MinHeight", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        INP_Default = 0.5, INP_MinScale = 0, INP_MaxScale = 1,
+        INP_MinAllowed = 0, INP_MaxAllowed = 1,
+    })
+    InMaxHeight = self:AddInput("Maximum height", "MaxHeight", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        INP_Default = 0.2, INP_MinScale = 0.025, INP_MaxScale = 0.375,
+        INP_MinAllowed = 0.025, INP_MaxAllowed = 0.375,
+    })
+    InRoundness = self:AddInput("Corner roundness", "Roundness", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        INP_Default = 0.5, INP_MinScale = 0, INP_MaxScale = 1,
+        INP_MinAllowed = 0, INP_MaxAllowed = 1,
+    })
+    InSensitivity = self:AddInput("Sensitivity", "Sensitivity", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        INP_Default = 1.5, INP_MinScale = 0.1, INP_MaxScale = 2.9,
+        INP_MinAllowed = 0.1, INP_MaxAllowed = 2.9,
+    })
+    InSmoothness = self:AddInput("Smoothness", "Smoothness", {
+        LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+        INP_Default = 0.5, INP_MinScale = 0, INP_MaxScale = 1,
+        INP_MinAllowed = 0, INP_MaxAllowed = 1,
+    })
+    InUpward = self:AddInput("Upward (off = centered)", "Upward", {
+        LINKID_DataType = "Number", INPID_InputControl = "CheckboxControl",
+        INP_Default = 0, INP_MinScale = 0, INP_MaxScale = 1,
+        INP_MinAllowed = 0, INP_MaxAllowed = 1, INP_Integer = true,
+    })
+    InTopLeftRed = self:AddInput("Bar color", "TopLeftRed", {
+        LINKID_DataType = "Number", INPID_InputControl = "ColorControl",
+        INP_Default = 1, INP_MinScale = 0, INP_MaxScale = 1,
+        INP_MinAllowed = 0, INP_MaxAllowed = 1, IC_ControlGroup = 1, IC_ControlID = 0,
+    })
+    InTopLeftGreen = self:AddInput("Green", "TopLeftGreen", {
+        LINKID_DataType = "Number", INPID_InputControl = "ColorControl",
+        INP_Default = 1, INP_MinScale = 0, INP_MaxScale = 1,
+        INP_MinAllowed = 0, INP_MaxAllowed = 1, IC_ControlGroup = 1, IC_ControlID = 1,
+    })
+    InTopLeftBlue = self:AddInput("Blue", "TopLeftBlue", {
+        LINKID_DataType = "Number", INPID_InputControl = "ColorControl",
+        INP_Default = 1, INP_MinScale = 0, INP_MaxScale = 1,
+        INP_MinAllowed = 0, INP_MaxAllowed = 1, IC_ControlGroup = 1, IC_ControlID = 2,
+    })
+    self:AddControlPage("Audio Setup")
+    InFile=self:AddInput("Audio file (WAV or MP3)","AudioFile",{
+        LINKID_DataType="Text",INPID_InputControl="FileControl",INPS_DefaultText="",
+        FCS_FilterString="Audio (*.wav;*.mp3)|*.wav;*.mp3|All Files (*.*)|*.*|",INP_External=false})
+    InAnalyze=self:AddInput("Analyze Audio","Analyze",{
+        LINKID_DataType="Number",INPID_InputControl="ButtonControl",INP_DoNotifyChanged=true,
+        INP_InitialNotify=false,INP_External=false})
+    InClearAudio=self:AddInput("Clear audio data","ClearAudio",{
+        LINKID_DataType="Number",INPID_InputControl="ButtonControl",INP_DoNotifyChanged=true,
+        INP_InitialNotify=false,INP_External=false})
+    InOffset=self:AddInput("Audio start (seconds)","AudioOffset",{
+        LINKID_DataType="Number",INPID_InputControl="SliderControl",INP_Default=0,
+        INP_MinScale=0,INP_MaxScale=60,INP_MinAllowed=0,INP_MaxAllowed=600})
+    InData=self:AddInput("Spectrum data","SpectrumData",{
+        LINKID_DataType="Text",INPID_InputControl="TextEditControl",INPS_DefaultText="",
+        INP_External=false,IC_Visible=false})
+    OutImage = self:AddOutput("Output", "Output", { LINKID_DataType = "Image", LINK_Main = 1 })
+end
+
+function NotifyChanged(inp,param,time)
+    if (inp~=InAnalyze and inp~=InClearAudio) or not param or param.Value~=1 then return end
+    local ok=pcall(function()
+        local path
+        if inp==InAnalyze then path=InFile:GetSource(time).Value end
+        InFile:SetSource(Text(""),time)
+        InData:SetSource(Text(""),time)
+        assert(InFile:GetSource(time).Value=="","Resolve did not clear the audio path")
+        assert(InData:GetSource(time).Value=="","Resolve did not clear the audio spectrum")
+        if inp==InClearAudio then return end
+        assert(type(path)=="string","Select a local WAV or MP3 file")
+        local ext=path:lower():sub(-4); assert(ext==".wav" or ext==".mp3","Select WAV or MP3")
+        path=localAudioPath(path)
+        local started=os.clock(); local frames,duration,rate,ch
+        if ext==".mp3" then frames,duration,rate,ch=decodeMP3(path) else frames,duration,rate,ch=loadWAV(path) end
+        local data=encode(frames,duration)
+        InData:SetSource(Text(data),time)
+        local stored=InData:GetSource(time).Value
+        assert(stored==data,"Resolve did not retain the complete spectrum")
+        print(string.format("SoulBeat Wanderer Visualizer READY: %.2fs, %d Hz, %d channel(s), %d spectra x %d bands, %.3fs CPU, %d stored bytes",duration,rate,ch,#frames,BANDS,os.clock()-started,#data))
+    end)
+    if not ok then
+        pcall(function() InFile:SetSource(Text(""),time) end)
+        pcall(function() InData:SetSource(Text(""),time) end)
+        if inp==InClearAudio then
+            print("SoulBeat Wanderer Visualizer FAIL: Could not confirm that the audio data was cleared.")
+        else
+            print("SoulBeat Wanderer Visualizer FAIL: Audio processing failed. Select a supported local WAV or MP3 file.")
+        end
+    end
+end
+-- Spectrum-native styles. All sampling is deterministic and request-local.
+local function movement(style,i,n,smooth,sensitivity,t,read)
+    local u=i/max(1,n-1)
+    local b=1+u*(BANDS-1)
+    if style==3 then b=1+math.abs(2*u-1)*(BANDS-1) end
+    local function at(band,delay) return read(t-delay,band) end
+    local a=at(b,0)
+    -- Asymmetric finite release envelope, no mutable history and no smoothing work at zero.
+    if smooth>0 then
+        local d=(style==2 and 0.055 or 0.035)*smooth
+        a=max(a,at(b,d)*0.83,at(b,2*d)*0.64,at(b,4*d)*0.35)
+    end
+    if style==0 then
+        a=a*0.50+at(b-1.5,0)*0.25+at(b+1.5,0)*0.25
+    elseif style==1 then a=a^1.3
+    elseif style==2 then
+        a=a*0.40+at(b-2,0)*0.24+at(b+2,0)*0.24+at(b-4,0)*0.06+at(b+4,0)*0.06
+    elseif style==3 then
+        a=a*0.7+at(b-1.5,0)*0.15+at(b+1.5,0)*0.15
+    end
+    return clamp(a*sensitivity,0,1)
+end
+-- Geometry in width-normalized coordinates; vertical units use the image aspect.
+local function geometry(n, width, gap, minHeight, maxHeight, aspect)
+    local step = min(width+gap,0.90/n)
+    local w = min(width*step/(width+gap),maxHeight*aspect)
+    local hmin = w/aspect+(maxHeight-w/aspect)*minHeight
+    return step,w,hmin
+end
+
+-- Host adapter: a single image and compound vector shape per request.
+local function value(input,req) return input:GetValue(req).Value end
+function Process(req)
+    local n = clamp(floor(value(InBarCount,req)+0.5),8,64)
+    local style = clamp(floor(value(InMovementStyle,req)+0.5),0,4)
+    local width = value(InBarWidth,req)
+    local gap = value(InBarGap,req)
+    local minHeight = value(InMinHeight,req)
+    local maxHeight = value(InMaxHeight,req)
+    local smooth = value(InSmoothness,req)
+    local sensitivity = value(InSensitivity,req)
+    local roundness = value(InRoundness,req)
+    local upward = value(InUpward,req)
+    local red,green,blue = value(InTopLeftRed,req),value(InTopLeftGreen,req),value(InTopLeftBlue,req)
+    local path=value(InFile,req)
+    local read,duration=spectrumReader(value(InData,req),path)
+    local fps=tonumber(self.Comp:GetPrefs("Comp.FrameFormat.Rate")) or 0
+    local start=tonumber(self.Comp.GlobalStart) or 0
+    local t=fps>0 and (req.Time-start)/fps+value(InOffset,req) or -1
+    local scale = max(1,Scale or 1)
+    local wpx,hpx = max(1,floor(Width/scale+0.5)),max(1,floor(Height/scale+0.5))
+    local aspect = Height/Width -- square-pixel geometry
+    local output = Image({IMG_Document=self.Comp,
+        {IMG_Channel="Red"},{IMG_Channel="Green"},{IMG_Channel="Blue"},{IMG_Channel="Alpha"},
+        IMG_Width=wpx, IMG_Height=hpx, IMG_XScale=XAspect, IMG_YScale=YAspect,
+        IMAT_OriginalWidth=Width, IMAT_OriginalHeight=Height,
+        IMG_Quality=not req:IsQuick(), IMG_MotionBlurQuality=not req:IsNoMotionBlur()})
+    output:Fill(Pixel({R=0,G=0,B=0,A=0}))
+    if not read or t<0 or t>=duration then OutImage:Set(req,output); return end
+    local step,w,hmin = geometry(n,width,gap,minHeight,maxHeight,aspect)
+    local shape = Shape()
+    local radius = w*roundness/2
+    for i=0,n-1 do
+        local h = hmin+(maxHeight-hmin)*movement(style,i,n,smooth,sensitivity,t,read)
+        local x = 0.5+(i-(n-1)/2)*step
+        local y = (0.5+upward*(h-maxHeight)/2)*aspect
+        local half = h*aspect/2
+        shape:AddRectangle(x-w/2,x+w/2,y-half,y+half,radius,8)
+    end
+    local channel = ImageChannel(output,8)
+    local fill = FillStyle()
+    local color = ChannelStyle()
+    color.Color = Pixel({R=red,G=green,B=blue,A=1})
+    channel:SetStyleFill(fill)
+    channel:ShapeFill(shape)
+    channel:PutToImage("CM_Merge",color)
+    OutImage:Set(req,output)
+end
