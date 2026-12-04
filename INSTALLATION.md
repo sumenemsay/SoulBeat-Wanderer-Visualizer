@@ -12,25 +12,21 @@ Inside the extracted ZIP, you will find two folders: **Fuses** and **Templates**
 
 ### Step 1: Install the Fuse
 
-1. Open the Fuses folder included in the download.
-2. Copy the file `SoulBeatWandererVisualizer.fuse`.
-3. Press Windows + R on your keyboard.
-4. Paste the following path and press Enter:
+1. Copy the folder path below. Press **Windows + R**, paste the path into Run, and press **Enter**. Leave the destination folder open.
 
 `%AppData%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Fuses`
 
-5. Paste the copied file into this folder.
+2. In a separate File Explorer window, open the **Fuses** folder from the extracted ZIP and copy `SoulBeatWandererVisualizer.fuse`.
+3. Switch back to the destination folder and paste the file there.
 
 ### Step 2: Install the template
 
-1. Open the Templates folder included in the download.
-2. Copy its contents, keeping any subfolders intact.
-3. Press Windows + R again.
-4. Paste the following path and press Enter:
+1. Copy the folder path below. Press **Windows + R**, paste the path into Run, and press **Enter**. Leave the destination folder open.
 
 `%AppData%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Templates`
 
-5. Paste the copied contents into this folder.
+2. In the extracted ZIP, open **Templates** and copy the **Edit** folder.
+3. Switch back to the destination **Templates** folder and paste **Edit** there. This places the `.setting` file under `Templates\Edit\Generators`.
 
 ### What if the folders do not exist?
 
